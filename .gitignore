@@ -1,0 +1,11 @@
+# runtime state & auth — never commit
+state/
+ping/
+codex-home/
+*.log
+
+# generated locally from the template by install.sh
+com.window-keeper.plist
+com.yash.window-keeper.plist
+
+.DS_Store
