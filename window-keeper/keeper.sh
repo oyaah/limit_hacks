@@ -11,6 +11,7 @@ set -u
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # repo dir, wherever cloned
 STATE="$DIR/state"
 LOG="$DIR/keeper.log"
+LIMIT_QUEUE_DIR="${LIMIT_QUEUE_DIR:-$(cd "$DIR/.." && pwd)/limit-queue}"
 
 # --- config (override via window-keeper.conf or env) -----------------------
 RESET="${RESET:-18120}"        # 5h2m — send just after the window expires
@@ -25,6 +26,10 @@ mkdir -p "$STATE" "$PING" "$CH"
 
 log(){ echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 have(){ command -v "$1" >/dev/null 2>&1; }
+queued(){
+  local name="$1"
+  [ -f "$LIMIT_QUEUE_DIR/state/pending/$name" ]
+}
 
 # bash watchdog (macOS has no `timeout`): run "$@", kill after $TIMEOUT secs.
 run_to(){
@@ -45,6 +50,11 @@ send(){
   now=$(date +%s)
   [ -f "$f" ] && last=$(cat "$f" 2>/dev/null || echo 0)
   (( now - last < RESET )) && return 0    # window still active, nothing to do
+
+  if queued "$name"; then
+    log "$name: window elapsed, but limit-queue has pending prompt — skipping '$MESSAGE'"
+    return 0
+  fi
 
   log "$name: window elapsed ($(( now - last ))s) — sending '$MESSAGE'"
   if run_to "$@" </dev/null; then

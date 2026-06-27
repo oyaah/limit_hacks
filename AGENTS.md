@@ -1,47 +1,23 @@
-<!--
-  ROOT AGENTS.md — whole-project source of truth. COMMITTED.
-  Vendor-neutral: Claude (via CLAUDE.md import), Codex, Cursor, Amp all read this.
-  Keep it durable and reviewed. Volatile/working notes go in .memory/ (gitignored).
--->
+# limit_hacks
 
-# window-keeper
+> Terminal-first helpers for Claude Code and Codex usage-window workflows.
 
-> Lightweight macOS automation that sends `hi` to Claude Code + Codex the moment
-> each 5-hour usage window resets, so a fresh window is always ticking.
+## Architecture
 
-## Architecture (the map)
-- `keeper.sh` — the loop body; launchd runs it every 60s. Per provider: if the
-  window has elapsed, send `hi` and record the epoch.
-- `install.sh` / `uninstall.sh` — generate/load and remove the LaunchAgent.
-- `com.window-keeper.plist.template` — plist rendered per-machine at install time.
-- `state/`, `ping/`, `codex-home/`, `*.log` — runtime, gitignored.
+- `window-keeper/` keeps 5-hour windows warm by sending a tiny first message after reset.
+- `limit-queue/` captures native Claude/Codex session IDs and schedules one real follow-up prompt for after reset.
+- `docs/plans/` holds durable implementation plans.
 
 ## Conventions
-- Bash, `set -u` in keeper.sh / `set -euo pipefail` in installers.
-- Pure bash + coreutils only. No dependencies. grep/cat/date, no jq/python.
-- Portable: never hardcode `$HOME` or username; derive paths from `BASH_SOURCE`.
 
-## Build / test / run
-- Install: `./install.sh`  (macOS launchd; loads agent, fires once immediately)
-- Uninstall: `./uninstall.sh`
-- Run once manually (as launchd does): `bash keeper.sh`
-- Syntax check: `bash -n keeper.sh`
-- Watch: `tail -f keeper.log`
+- Bash/coreutils first. Keep the tool lightweight.
+- Do not commit runtime state, logs, auth files, prompt queues, generated plists, or transcripts.
+- Never shell-evaluate user prompt text. Pass prompts as argv/stdin only.
+- Derive paths from `BASH_SOURCE`; do not hardcode usernames or clone locations.
+- Prefer native provider session IDs over terminal control.
 
-## Invariants (do not break)
-- The script sends each window's FIRST message — that is why reset = last_send +
-  RESET exactly, with NO log parsing. Don't add reset-time scraping; it's by design.
-- State (`state/<provider>.last`) is updated ONLY on a successful send. A failed
-  send is logged loudly and retried next tick — never silently swallowed.
-- Never commit `state/`, `codex-home/` (holds the auth symlink), `ping/`, `*.log`,
-  or the generated `com.window-keeper.plist`. Auth must never reach git.
-- RESET default 18120 (5h2m): send just AFTER the window expires, never before —
-  sending early just wastes a message inside the still-active window.
+## Build / Test
 
-## Gotchas
-- macOS has no `timeout`; keeper.sh uses a bash watchdog (`run_to`). Reap the
-  watchdog with `{ kill && wait; } 2>/dev/null` or it prints `Terminated: 15`.
-- A bare `codex exec "hi"` drags in `~/.codex/AGENTS.md` + skills + hooks (~20k
-  tokens, real file reads). The minimal `CODEX_HOME=./codex-home` (auth symlink
-  only) + `-C ./ping` + `--ephemeral` + `-s read-only` strips it to ~9k.  -> topics/codex-light-ping.md
-- launchd starts with a bare PATH; install.sh injects the CLIs' real bin dirs.
+- Window keeper syntax: `bash -n window-keeper/keeper.sh`
+- Limit queue syntax: `bash -n limit-queue/bin/lq limit-queue/watch.sh`
+- Tests: `for t in limit-queue/tests/*_test.sh window-keeper/tests/*_test.sh; do bash "$t"; done`

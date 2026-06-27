@@ -2,11 +2,18 @@
 state/
 ping/
 codex-home/
+window-keeper/state/
+window-keeper/ping/
+window-keeper/codex-home/
+limit-queue/state/
 *.log
+*.log.*
 
 # generated locally from the template by install.sh
 com.window-keeper.plist
 com.yash.window-keeper.plist
+window-keeper/com.window-keeper.plist
+limit-queue/com.limit-hacks.queue.plist
 
 .DS_Store
 

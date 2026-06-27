@@ -1,0 +1,212 @@
+#!/bin/bash
+set -euo pipefail
+
+LQ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/state.sh"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/session_registry.sh"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/capture_claude.sh"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/capture_codex.sh"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/reset_keeper_state.sh"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/reset_codex.sh"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/send_claude.sh"
+# shellcheck disable=SC1091
+. "$LQ_DIR/lib/send_codex.sh"
+
+usage(){
+  cat <<'EOF'
+Usage:
+  lq start <claude|codex> [provider args...]
+  lq capture <claude|codex> <session-id|--latest|--cwd>
+  lq sessions
+  lq queue <claude|codex> [--edit|--stdin|message...]
+  lq status [--watch]
+  lq logs <claude|codex>
+  lq clear <claude|codex>
+  lq watch
+EOF
+}
+
+cmd_start(){
+  local provider="${1:-}"; shift || true
+  require_provider "$provider"
+  case "$provider" in
+    claude) start_claude "$@" ;;
+    codex) start_codex "$@" ;;
+  esac
+}
+
+cmd_capture(){
+  local provider="${1:-}" arg="${2:-}"
+  require_provider "$provider"
+  [ -n "$arg" ] || die "capture needs a session id, --latest, or --cwd"
+  case "$provider:$arg" in
+    claude:--latest) capture_claude_latest ;;
+    codex:--latest) capture_codex_latest ;;
+    codex:--cwd) capture_codex_cwd "$PWD" ;;
+    claude:*) capture_claude_manual "$arg" ;;
+    codex:*) capture_codex_manual "$arg" ;;
+  esac
+}
+
+read_prompt(){
+  local provider="$1" mode prompt
+  shift || true
+  mode="${1:-}"
+  case "$mode" in
+    --edit)
+      ${EDITOR:-vi} "$(prompt_file "$provider")"
+      ;;
+    --stdin)
+      cat > "$(prompt_file "$provider")"
+      ;;
+    "")
+      die "queue needs --edit, --stdin, or message text"
+      ;;
+    *)
+      prompt="$*"
+      [ -n "$prompt" ] || die "message text is empty"
+      printf "%s\n" "$prompt" > "$(prompt_file "$provider")"
+      ;;
+  esac
+  [ -s "$(prompt_file "$provider")" ] || die "prompt is empty"
+}
+
+cmd_queue(){
+  local provider="${1:-}" session_id reset_at log_path
+  require_provider "$provider"
+  shift || true
+  load_session "$provider" || die "no captured $provider session; run lq capture $provider <id>"
+  session_id="$SESSION_ID"
+  read_prompt "$provider" "$@"
+  reset_at=$(reset_for_provider "$provider" 2>/dev/null || true)
+  [ -n "$reset_at" ] || reset_at=0
+  log_path="$LQ_LOGS/$provider-$(date +%Y%m%d%H%M%S).log"
+  write_queue "$provider" "$session_id" "$reset_at" pending "$log_path"
+  mark_pending "$provider"
+  echo "queued $provider for session $session_id"
+}
+
+format_time(){
+  local ts="$1"
+  [ "$ts" = 0 ] && { echo "unknown"; return; }
+  date -r "$ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -d "@$ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$ts"
+}
+
+print_status_once(){
+  local provider
+  echo "Sessions:"
+  list_sessions || true
+  echo
+  echo "Queue:"
+  for provider in claude codex; do
+    if load_queue "$provider"; then
+      printf "%s\t%s\t%s\treset=%s\tlog=%s\n" "$provider" "$STATUS" "$SESSION_ID" "$(format_time "$RESET_AT")" "$LOG_PATH"
+    else
+      printf "%s\t(empty)\n" "$provider"
+    fi
+  done
+}
+
+cmd_status(){
+  if [ "${1:-}" = "--watch" ]; then
+    while true; do
+      clear
+      print_status_once
+      sleep 5
+    done
+  fi
+  print_status_once
+}
+
+send_provider(){
+  local provider="$1" output_file
+  load_queue "$provider" || return 0
+  [ "$STATUS" = pending ] || return 0
+  [ -f "$PROMPT_FILE" ] || { write_queue "$provider" "$SESSION_ID" "$RESET_AT" failed "$LOG_PATH"; clear_pending "$provider"; return 1; }
+
+  case "$provider" in
+    claude)
+      if send_claude "$SESSION_ID" "$PROMPT_FILE" "$LOG_PATH"; then
+        write_queue "$provider" "$SESSION_ID" "$RESET_AT" sent "$LOG_PATH"
+        clear_pending "$provider"
+        update_keeper_anchor "$provider"
+      else
+        write_queue "$provider" "$SESSION_ID" "$RESET_AT" failed "$LOG_PATH"
+        clear_pending "$provider"
+        return 1
+      fi
+      ;;
+    codex)
+      output_file="$LQ_LOGS/$provider-last-message.txt"
+      if send_codex "$SESSION_ID" "$PROMPT_FILE" "$LOG_PATH" "$output_file"; then
+        write_queue "$provider" "$SESSION_ID" "$RESET_AT" sent "$LOG_PATH"
+        clear_pending "$provider"
+        update_keeper_anchor "$provider"
+      else
+        write_queue "$provider" "$SESSION_ID" "$RESET_AT" failed "$LOG_PATH"
+        clear_pending "$provider"
+        return 1
+      fi
+      ;;
+  esac
+}
+
+cmd_watch(){
+  local provider reset_at now_ts failed=0
+  now_ts=$(now)
+  for provider in claude codex; do
+    load_queue "$provider" || continue
+    [ "$STATUS" = pending ] || continue
+    reset_at=$(reset_for_provider "$provider" 2>/dev/null || echo "$RESET_AT")
+    case "$reset_at" in ''|*[!0-9]*) reset_at="$RESET_AT" ;; esac
+    [ "$reset_at" = 0 ] && continue
+    if [ "$now_ts" -ge "$reset_at" ]; then
+      send_provider "$provider" || failed=1
+    else
+      write_queue "$provider" "$SESSION_ID" "$reset_at" pending "$LOG_PATH"
+    fi
+  done
+  return "$failed"
+}
+
+cmd_logs(){
+  local provider="${1:-}"
+  require_provider "$provider"
+  load_queue "$provider" || die "no queue record for $provider"
+  [ -f "$LOG_PATH" ] || die "log not found: $LOG_PATH"
+  cat "$LOG_PATH"
+}
+
+cmd_clear(){
+  local provider="${1:-}"
+  require_provider "$provider"
+  if load_queue "$provider"; then
+    write_queue "$provider" "$SESSION_ID" "$RESET_AT" cleared "$LOG_PATH"
+  fi
+  clear_pending "$provider"
+  echo "cleared $provider"
+}
+
+cmd="${1:-}"
+[ -n "$cmd" ] || { usage; exit 1; }
+shift || true
+
+case "$cmd" in
+  start) cmd_start "$@" ;;
+  capture) cmd_capture "$@" ;;
+  sessions) list_sessions ;;
+  queue) cmd_queue "$@" ;;
+  status) cmd_status "$@" ;;
+  logs) cmd_logs "$@" ;;
+  clear) cmd_clear "$@" ;;
+  watch) cmd_watch ;;
+  -h|--help|help) usage ;;
+  *) usage; exit 1 ;;
+esac
