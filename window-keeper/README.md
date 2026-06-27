@@ -26,8 +26,8 @@ always the first message of the window. ~60 lines of bash, no dependencies.
 ## Install
 
 ```bash
-git clone https://github.com/oyaah/window-keeper.git
-cd window-keeper/window-keeper
+git clone https://github.com/oyaah/limit_hacks.git
+cd limit_hacks/window-keeper
 ./install.sh
 ```
 
