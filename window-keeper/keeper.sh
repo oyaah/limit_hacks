@@ -17,6 +17,8 @@ LIMIT_QUEUE_DIR="${LIMIT_QUEUE_DIR:-$(cd "$DIR/.." && pwd)/limit-queue}"
 RESET="${RESET:-18120}"        # 5h2m — send just after the window expires
 TIMEOUT="${TIMEOUT:-240}"      # kill a send that hangs longer than this (sec)
 MESSAGE="${MESSAGE:-hi}"       # message to send
+KEEP_AWAKE="${KEEP_AWAKE:-0}"  # 1/true/yes: use caffeinate to prevent idle sleep
+AWAKE_BUFFER="${AWAKE_BUFFER:-300}"
 [ -f "$DIR/window-keeper.conf" ] && . "$DIR/window-keeper.conf"
 
 CH="$DIR/codex-home"           # minimal CODEX_HOME: auth only, no AGENTS.md/skills/hooks
@@ -29,6 +31,45 @@ have(){ command -v "$1" >/dev/null 2>&1; }
 queued(){
   local name="$1"
   [ -f "$LIMIT_QUEUE_DIR/state/pending/$name" ]
+}
+awake_enabled(){
+  case "$KEEP_AWAKE" in 1|true|yes|on) return 0 ;; *) return 1 ;; esac
+}
+next_send_delay(){
+  local now f last target delay best=
+  now=$(date +%s)
+  for f in "$STATE"/*.last; do
+    [ -f "$f" ] || continue
+    last=$(cat "$f" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) continue ;; esac
+    target=$(( last + RESET ))
+    delay=$(( target - now ))
+    (( delay < 0 )) && delay=0
+    if [ -z "$best" ] || (( delay < best )); then
+      best=$delay
+    fi
+  done
+  [ -n "$best" ] || return 1
+  echo "$best"
+}
+keep_awake(){
+  awake_enabled || return 0
+  have caffeinate || { log "awake: KEEP_AWAKE set but caffeinate not found"; return 0; }
+
+  local pid_file="$STATE/caffeinate.pid" pid delay seconds
+  if [ -f "$pid_file" ]; then
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && return 0
+    rm -f "$pid_file"
+  fi
+
+  delay=$(next_send_delay 2>/dev/null || true)
+  [ -n "$delay" ] || return 0
+  seconds=$(( delay + AWAKE_BUFFER ))
+  (( seconds < 60 )) && seconds=60
+  caffeinate -im -t "$seconds" >/dev/null 2>&1 &
+  echo $! > "$pid_file"
+  log "awake: caffeinate active for ${seconds}s"
 }
 
 # bash watchdog (macOS has no `timeout`): run "$@", kill after $TIMEOUT secs.
@@ -73,5 +114,6 @@ fi
 if have codex; then
   send codex env CODEX_HOME="$CH" codex exec --skip-git-repo-check --ephemeral -s read-only -C "$PING" "$MESSAGE"; sent_any=1
 fi
+keep_awake
 [ "$sent_any" = 0 ] && log "ERROR: neither 'claude' nor 'codex' CLI found in PATH ($PATH)"
 exit 0

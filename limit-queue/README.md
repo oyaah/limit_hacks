@@ -44,6 +44,35 @@ limit-queue/bin/lq queue codex --stdin < prompt.txt
 
 Only one prompt per provider is pending in v1. A new `queue` command replaces the previous pending prompt.
 
+## Try Now, Queue On Limit
+
+```bash
+limit-queue/bin/lq try claude "continue the refactor"
+limit-queue/bin/lq try codex --stdin < prompt.txt
+```
+
+`try` sends through the provider's native resume command immediately. If the CLI output looks like a usage-limit error, `limit-queue` keeps the same prompt pending and fires it when the reset source says the window is back. Ordinary failures are marked failed instead of being queued.
+
+## Type And Press Enter
+
+```bash
+limit-queue/bin/lq chat claude
+limit-queue/bin/lq chat codex
+```
+
+`chat` is a tiny terminal loop around `try`: every line you enter is sent now, and the first limit-blocked line is queued for reset. The loop exits after queueing so the pending prompt is not overwritten.
+
+## Connect An Open TUI Session
+
+If Claude Code or Codex is already open and showing a limit message, leave it open and run one of these in another terminal:
+
+```bash
+limit-queue/bin/lq connect claude --latest
+limit-queue/bin/lq connect codex --cwd
+```
+
+Then type the next prompt in the original Claude/Codex terminal. `connect` watches that session's JSONL transcript and queues the prompt when the transcript shows a limit. It exits after queueing one prompt.
+
 ## Inspect and Recover
 
 ```bash
