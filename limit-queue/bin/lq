@@ -1,7 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 
-LQ_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  SOURCE_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  case "$TARGET" in
+    /*) SOURCE="$TARGET" ;;
+    *) SOURCE="$SOURCE_DIR/$TARGET" ;;
+  esac
+done
+LQ_DIR="$(cd -P "$(dirname "$SOURCE")/.." && pwd)"
 # shellcheck disable=SC1091
 . "$LQ_DIR/lib/state.sh"
 # shellcheck disable=SC1091
@@ -26,6 +35,10 @@ Usage:
   lq capture <claude|codex> <session-id|--latest|--cwd>
   lq sessions
   lq queue <claude|codex> [--edit|--stdin|message...]
+  lq try <claude|codex> [--edit|--stdin|message...]
+  lq chat <claude|codex>
+  lq connect <claude|codex> [session-id|--latest|--cwd]
+  lq recover <claude|codex> [session-id|--latest|--cwd]
   lq status [--watch]
   lq logs <claude|codex>
   lq clear <claude|codex>
@@ -86,11 +99,34 @@ cmd_queue(){
   session_id="$SESSION_ID"
   read_prompt "$provider" "$@"
   reset_at=$(reset_for_provider "$provider" 2>/dev/null || true)
-  [ -n "$reset_at" ] || reset_at=0
+  [ -n "$reset_at" ] || die "could not determine $provider reset; run window-keeper once or try again when provider reset data is available"
   log_path="$LQ_LOGS/$provider-$(date +%Y%m%d%H%M%S).log"
   write_queue "$provider" "$session_id" "$reset_at" pending "$log_path"
   mark_pending "$provider"
   echo "queued $provider for session $session_id"
+}
+
+limit_error_log(){
+  local log_path="$1"
+  [ -f "$log_path" ] || return 1
+  grep -Eiq 'rate.?limit|usage.?limit|limit (reached|exceeded)|too many requests|try again later|quota' "$log_path"
+}
+
+limit_error_text(){
+  grep -Eiq 'rate.?limit|usage.?limit|limit (reached|exceeded)|too many requests|try again later|quota'
+}
+
+queue_prompt_text(){
+  local provider="$1" session_id="$2" prompt="$3" reset_at log_path
+  if load_queue "$provider" && [ "$STATUS" = pending ]; then
+    die "$provider already has a pending prompt; run lq clear $provider before replacing it"
+  fi
+  printf "%s\n" "$prompt" > "$(prompt_file "$provider")"
+  reset_at=$(reset_for_provider "$provider" 2>/dev/null || true)
+  [ -n "$reset_at" ] || die "could not determine $provider reset; prompt left at $(prompt_file "$provider")"
+  log_path="$LQ_LOGS/$provider-$(date +%Y%m%d%H%M%S).log"
+  write_queue "$provider" "$session_id" "$reset_at" pending "$log_path"
+  mark_pending "$provider"
 }
 
 format_time(){
@@ -133,6 +169,7 @@ send_provider(){
 
   case "$provider" in
     claude)
+      load_session "$provider" || true
       if send_claude "$SESSION_ID" "$PROMPT_FILE" "$LOG_PATH"; then
         write_queue "$provider" "$SESSION_ID" "$RESET_AT" sent "$LOG_PATH"
         clear_pending "$provider"
@@ -156,6 +193,224 @@ send_provider(){
       fi
       ;;
   esac
+}
+
+try_send_provider(){
+  local provider="$1" session_id="$2" log_path="$3" output_file
+  case "$provider" in
+    claude)
+      send_claude "$session_id" "$(prompt_file "$provider")" "$log_path"
+      ;;
+    codex)
+      output_file="$LQ_LOGS/$provider-last-message.txt"
+      send_codex "$session_id" "$(prompt_file "$provider")" "$log_path" "$output_file"
+      ;;
+  esac
+}
+
+cmd_try(){
+  local provider="${1:-}" session_id reset_at log_path
+  require_provider "$provider"
+  shift || true
+  load_session "$provider" || die "no captured $provider session; run lq capture $provider <id>"
+  session_id="$SESSION_ID"
+  read_prompt "$provider" "$@"
+  log_path="$LQ_LOGS/$provider-$(date +%Y%m%d%H%M%S).log"
+
+  if try_send_provider "$provider" "$session_id" "$log_path"; then
+    write_queue "$provider" "$session_id" 0 sent "$log_path"
+    clear_pending "$provider"
+    update_keeper_anchor "$provider"
+    echo "sent $provider to session $session_id"
+    return 0
+  fi
+
+  if limit_error_log "$log_path"; then
+    reset_at=$(reset_for_provider "$provider" 2>/dev/null || true)
+    if [ -z "$reset_at" ]; then
+      write_queue "$provider" "$session_id" 0 failed "$log_path"
+      clear_pending "$provider"
+      echo "hit $provider limit but could not determine reset; prompt left at $(prompt_file "$provider")" >&2
+      return 1
+    fi
+    write_queue "$provider" "$session_id" "$reset_at" pending "$log_path"
+    mark_pending "$provider"
+    echo "queued $provider for session $session_id after limit"
+    return 0
+  fi
+
+  write_queue "$provider" "$session_id" 0 failed "$log_path"
+  clear_pending "$provider"
+  echo "send failed for $provider; not queued because this did not look like a limit error" >&2
+  return 1
+}
+
+cmd_chat(){
+  local provider="${1:-}" line
+  require_provider "$provider"
+  [ "$#" -eq 1 ] || die "chat takes only a provider"
+  load_session "$provider" || die "no captured $provider session; run lq capture $provider <id>"
+
+  echo "Type a prompt and press Enter. /exit quits."
+  while true; do
+    printf "%s> " "$provider" >&2
+    IFS= read -r line || break
+    case "$line" in
+      "" ) continue ;;
+      /exit|/quit ) break ;;
+    esac
+
+    if cmd_try "$provider" "$line"; then
+      if load_queue "$provider" && [ "$STATUS" = pending ]; then
+        echo "$provider prompt queued; leaving chat so you do not overwrite it"
+        break
+      fi
+    else
+      echo "$provider send failed; prompt not queued" >&2
+    fi
+  done
+}
+
+transcript_for_session(){
+  local provider="$1" session_id="$2" file meta id
+  case "$provider" in
+    claude)
+      find "$HOME/.claude/projects" -maxdepth 2 -type f -name "$session_id.jsonl" -print 2>/dev/null | head -n 1
+      ;;
+    codex)
+      find "$HOME/.codex/sessions" -type f -name '*.jsonl' -print 2>/dev/null |
+        while IFS= read -r file; do
+          meta=$(codex_meta_for_file "$file")
+          id=$(printf "%s" "$meta" | json_field id)
+          [ "$id" = "$session_id" ] || continue
+          printf "%s\n" "$file"
+          break
+        done
+      ;;
+  esac
+}
+
+latest_transcript(){
+  local provider="$1"
+  case "$provider" in
+    claude) find "$HOME/.claude/projects" -maxdepth 2 -type f -name '*.jsonl' -exec ls -t {} + 2>/dev/null | head -n 1 ;;
+    codex) find "$HOME/.codex/sessions" -type f -name '*.jsonl' -exec ls -t {} + 2>/dev/null | head -n 1 ;;
+  esac
+}
+
+session_id_from_transcript(){
+  local provider="$1" file="$2" meta id
+  case "$provider" in
+    claude) basename "$file" .jsonl ;;
+    codex)
+      meta=$(codex_meta_for_file "$file")
+      id=$(printf "%s" "$meta" | json_field id)
+      printf "%s\n" "$id"
+      ;;
+  esac
+}
+
+prompt_from_transcript_line(){
+  local provider="$1"
+  case "$provider" in
+    claude)
+      jq -r 'if .type=="last-prompt" then .lastPrompt else empty end' 2>/dev/null
+      ;;
+    codex)
+      jq -r 'if .payload.type?=="user_message" then .payload.message else empty end' 2>/dev/null
+      ;;
+  esac
+}
+
+resolve_transcript_arg(){
+  local provider="$1" arg="${2:-}" file
+  require_provider "$provider"
+  case "${provider}:${arg:-}" in
+    claude:|claude:--latest)
+      file=$(latest_transcript claude)
+      ;;
+    codex:|codex:--latest)
+      file=$(latest_transcript codex)
+      ;;
+    codex:--cwd)
+      capture_codex_cwd "$PWD" >/dev/null
+      load_session codex || die "could not capture codex session"
+      file=$(transcript_for_session codex "$SESSION_ID")
+      ;;
+    claude:*|codex:*)
+      is_uuid "$arg" || die "invalid $provider session id: $arg"
+      file=$(transcript_for_session "$provider" "$arg")
+      ;;
+  esac
+  [ -n "${file:-}" ] && [ -f "$file" ] || die "no $provider transcript found"
+  printf "%s\n" "$file"
+}
+
+latest_prompt_from_transcript(){
+  local provider="$1" file="$2"
+  case "$provider" in
+    claude) jq -r 'select(.type=="last-prompt") | .lastPrompt' "$file" 2>/dev/null | tail -n 1 ;;
+    codex) jq -r 'select(.payload.type?=="user_message") | .payload.message' "$file" 2>/dev/null | tail -n 1 ;;
+  esac
+}
+
+cmd_recover(){
+  local provider="${1:-}" arg="${2:-}" file session_id prompt
+  command -v jq >/dev/null 2>&1 || die "recover needs jq for safe JSON transcript parsing"
+  file=$(resolve_transcript_arg "$provider" "$arg")
+  session_id=$(session_id_from_transcript "$provider" "$file")
+  is_uuid "$session_id" || die "could not read $provider session id from transcript"
+  tail -n 300 "$file" | limit_error_text || die "no recent limit marker found in $provider transcript"
+  prompt=$(latest_prompt_from_transcript "$provider" "$file")
+  [ -n "$prompt" ] || die "no recent user prompt found in $provider transcript"
+  write_session "$provider" "$session_id" connected "$(pwd)" ""
+  queue_prompt_text "$provider" "$session_id" "$prompt"
+  echo "queued latest $provider prompt from transcript"
+}
+
+cmd_connect(){
+  local provider="${1:-}" arg="${2:-}" file session_id line_no total new_from line prompt last_prompt= limited=0 queued=0
+  command -v jq >/dev/null 2>&1 || die "connect needs jq for safe JSON transcript parsing"
+  file=$(resolve_transcript_arg "$provider" "$arg")
+  session_id=$(session_id_from_transcript "$provider" "$file")
+  is_uuid "$session_id" || die "could not read $provider session id from transcript"
+  write_session "$provider" "$session_id" connected "$(pwd)" ""
+
+  tail -n 200 "$file" | limit_error_text && limited=1
+  line_no=$(wc -l < "$file" | tr -d ' ')
+  echo "connected $provider $session_id"
+  [ "$limited" = 1 ] && echo "$provider looks limited already; next prompt in this session will be queued"
+
+  while true; do
+    total=$(wc -l < "$file" | tr -d ' ')
+    if [ "$total" -gt "$line_no" ]; then
+      new_from=$(( line_no + 1 ))
+      while IFS= read -r line; do
+        prompt=$(printf "%s\n" "$line" | prompt_from_transcript_line "$provider")
+        if [ -n "$prompt" ]; then
+          last_prompt="$prompt"
+          if [ "$limited" = 1 ]; then
+            queue_prompt_text "$provider" "$session_id" "$last_prompt"
+            echo "queued $provider prompt from connected session"
+            queued=1
+            break
+          fi
+        fi
+        if printf "%s\n" "$line" | limit_error_text; then
+          limited=1
+          if [ -n "$last_prompt" ]; then
+            queue_prompt_text "$provider" "$session_id" "$last_prompt"
+            echo "queued $provider prompt from connected session"
+            queued=1
+            break
+          fi
+        fi
+      done < <(tail -n +"$new_from" "$file")
+      line_no="$total"
+    fi
+    [ "$queued" = 1 ] && break
+    sleep 2
+  done
 }
 
 cmd_watch(){
@@ -187,9 +442,7 @@ cmd_logs(){
 cmd_clear(){
   local provider="${1:-}"
   require_provider "$provider"
-  if load_queue "$provider"; then
-    write_queue "$provider" "$SESSION_ID" "$RESET_AT" cleared "$LOG_PATH"
-  fi
+  rm -f "$(queue_file "$provider")"
   clear_pending "$provider"
   echo "cleared $provider"
 }
@@ -203,6 +456,10 @@ case "$cmd" in
   capture) cmd_capture "$@" ;;
   sessions) list_sessions ;;
   queue) cmd_queue "$@" ;;
+  try) cmd_try "$@" ;;
+  chat) cmd_chat "$@" ;;
+  connect) cmd_connect "$@" ;;
+  recover) cmd_recover "$@" ;;
   status) cmd_status "$@" ;;
   logs) cmd_logs "$@" ;;
   clear) cmd_clear "$@" ;;

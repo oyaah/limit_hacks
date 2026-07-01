@@ -80,7 +80,10 @@ Optional `window-keeper.conf` next to `keeper.sh` (or env vars):
 RESET=18120     # window length in seconds + small buffer (default 5h2m)
 TIMEOUT=240     # kill a send that hangs longer than this
 MESSAGE=hi      # what to send
+KEEP_AWAKE=1    # optional: prevent idle sleep with caffeinate until next send
 ```
+
+`KEEP_AWAKE=1` starts one bounded `caffeinate` guard. It prevents macOS idle sleep; it cannot run sends while the Mac is already asleep.
 
 ## Files
 

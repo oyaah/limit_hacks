@@ -1,7 +1,9 @@
 #!/bin/bash
 
 parse_codex_reset_json(){
-  sed -n 's/.*"resetsAt":\([0-9][0-9]*\).*/\1/p' | head -n 1
+  tr -d '\n' |
+    sed -n 's/.*"primary"[[:space:]]*:[[:space:]]*{[^}]*"resetsAt"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' |
+    head -n 1
 }
 
 codex_app_server_reset(){

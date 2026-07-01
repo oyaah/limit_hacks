@@ -64,10 +64,30 @@ Existing Claude session: copy the session ID Claude shows after double Ctrl-C.
 lq capture claude f6bb3fe4-6789-42b4-8862-a8200e927b30
 ```
 
-Queue your next message:
+Type prompts and press Enter. If Claude is limited, the same prompt is queued for reset:
+
+```bash
+lq chat claude
+```
+
+Already inside a Claude Code session that hit the limit? Keep that session open, then run this in another terminal:
+
+```bash
+lq connect claude --latest
+```
+
+Now type the next prompt in the original Claude terminal. `limit-queue` reads that same session transcript and queues the prompt for reset.
+
+Queue a prompt directly:
 
 ```bash
 lq queue claude --edit
+```
+
+Or send now and queue the same prompt only if Claude reports a usage limit:
+
+```bash
+lq try claude "continue the refactor"
 ```
 
 When the reset arrives, `limit-queue` sends it with native resume:
@@ -90,11 +110,31 @@ Or copy the session ID from `/status` inside Codex:
 lq capture codex 019f07d9-018d-7b33-8990-f91e081b2cc6
 ```
 
-Queue your next message:
+Type prompts and press Enter. If Codex is limited, the same prompt is queued for reset:
+
+```bash
+lq chat codex
+```
+
+Already inside a Codex session that hit the limit? Keep that session open, then run this in another terminal from the same repo/worktree:
+
+```bash
+lq connect codex --cwd
+```
+
+Now type the next prompt in the original Codex terminal. `limit-queue` reads that same session transcript and queues the prompt for reset.
+
+Queue a prompt directly:
 
 ```bash
 lq queue codex --edit
 lq queue codex "continue exactly where we stopped"
+```
+
+Or send now and queue the same prompt only if Codex reports a usage limit:
+
+```bash
+lq try codex --stdin < prompt.txt
 ```
 
 When the reset arrives, `limit-queue` sends it with native resume:
@@ -114,6 +154,12 @@ lq capture codex <session-id>
 lq capture codex --cwd
 lq queue claude --edit
 lq queue codex --stdin < prompt.txt
+lq try claude "send now or queue on limit"
+lq try codex --edit
+lq chat claude
+lq chat codex
+lq connect claude --latest
+lq connect codex --cwd
 lq sessions
 lq status
 lq logs codex
@@ -125,6 +171,16 @@ lq clear claude
 If no real prompt is queued, `window-keeper` sends `hi` after reset.
 
 If a real prompt is queued, `window-keeper` skips `hi` for that provider so your queued prompt gets the fresh window first. After a successful queued send, `limit-queue` updates `window-keeper`'s state anchor.
+
+## Sleep and Awake Mode
+
+`launchd` does not run these scripts while your Mac is asleep. If you need the next reset to fire while you are away, enable macOS idle-sleep prevention:
+
+```bash
+echo 'KEEP_AWAKE=1' > window-keeper/window-keeper.conf
+```
+
+This uses `/usr/bin/caffeinate` with a bounded timeout. It prevents idle sleep before the reset; it cannot send anything from a Mac that is already asleep.
 
 ## Files and State
 
@@ -149,7 +205,7 @@ This removes the LaunchAgents and `~/.local/bin/lq`. Runtime state and logs stay
 
 ## Safety Notes
 
-- `limit-queue` resumes saved Claude/Codex conversations. It does not inject text into terminal windows.
+- `limit-queue` resumes saved Claude/Codex conversations. `lq connect` watches the session transcript; it still does not inject text into terminal windows.
 - Prompt text is passed as one argv value for Claude and stdin for Codex. It is never shell-evaluated.
 - `--last` is deliberately not used by default because it can target the wrong session.
 - `window-keeper` sends a real message. Keep the default 5h2m buffer unless you know what you are doing.
