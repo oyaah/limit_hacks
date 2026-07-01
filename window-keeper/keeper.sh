@@ -67,7 +67,7 @@ keep_awake(){
   [ -n "$delay" ] || return 0
   seconds=$(( delay + AWAKE_BUFFER ))
   (( seconds < 60 )) && seconds=60
-  caffeinate -im -t "$seconds" >/dev/null 2>&1 &
+  nohup caffeinate -i -t "$seconds" >/dev/null 2>&1 &
   echo $! > "$pid_file"
   log "awake: caffeinate active for ${seconds}s"
 }

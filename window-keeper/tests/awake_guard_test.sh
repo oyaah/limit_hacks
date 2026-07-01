@@ -46,7 +46,7 @@ done
 
 [ -f "$TMP/caffeinate.args" ] || fail "caffeinate was not started"
 [ "$(wc -l < "$TMP/caffeinate.args" | tr -d ' ')" = 1 ] || fail "duplicate caffeinate guard started"
-grep -q -- "-im" "$TMP/caffeinate.args" || fail "caffeinate did not get idle-sleep flags"
+grep -q -- "-i" "$TMP/caffeinate.args" || fail "caffeinate did not get idle-sleep flag"
 grep -q -- "-t" "$TMP/caffeinate.args" || fail "caffeinate did not get timeout"
 
 pid=$(cat "$WK/state/caffeinate.pid")
